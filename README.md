@@ -53,6 +53,8 @@ docker run \
   ghcr.io/hacdias/webdav -c /config.yml
 ```
 
+For healthchecks, `<prefix>/__webdav__/health` answers `200 OK` to `GET` and `HEAD` without authentication. The image checks it at `http://127.0.0.1:6065/__webdav__/health`, so if you change the port or prefix, or enable TLS, override `healthcheck` with the right URL.
+
 If you are using [fail2ban](#fail2ban-setup), it would be helpful to add the parameters listed below. They will assist in analyzing 
 the log.
 
@@ -111,8 +113,9 @@ behindProxy: false
 
 # The directory that will be able to be accessed by the users when connecting.
 # This directory will be used by users unless they have their own 'directory' defined.
-# By default it points to the working directory. In the case of the compose file above,
-# that is /data.
+# By default it points to the working directory, which is / in the Docker image, so
+# set it explicitly, e.g. to /data for the compose file above. The image's working
+# directory may change in a future major version.
 directory: /data
 
 # Alternatively, replace 'directory' with 'directories' to expose multiple
@@ -278,6 +281,8 @@ Overwriting a destination is authorized for what it destroys. A `COPY` or `MOVE`
 Rules follow the case sensitivity of the file system, which each served directory is probed for at startup. Where names are case-insensitive, as on APFS and NTFS, `path: /secret/` also covers `/SECRET/`, a `regex` is matched against the folded path as well as the path as written, and Unicode normal forms count as one name. Elsewhere rules are matched exactly, since `/secret` and `/SECRET` are then different directories.
 
 On Windows, a request for a name that Windows would open as a different file is refused with `400 Bad Request`, since a rule written for the real name would not cover it. That is a name containing `\` or `:`, ending in `.` or a space, a device name such as `CON`, or one shaped like an 8.3 short name such as `SECRET~1` or `REPORT~1.TXT`. Files whose real names look like that cannot be reached on Windows. Short names also resolve on some file systems elsewhere, such as FAT32 drives on Linux and Windows folders bind-mounted into Docker Desktop: don't rely on rules there, or disable 8.3 names on the volume with `fsutil 8dot3name set`.
+
+Symbolic links are followed, and rules are matched against the path of the link, not of its target. A link at `/public/docs` to `/private` serves everything under `/private` at `/public/docs/`, with the permissions that apply there instead of those set by `path: /private/`. A link can also point outside the served directory. WebDAV clients cannot create links, so only links placed on the file system do this.
 
 ### CORS
 
