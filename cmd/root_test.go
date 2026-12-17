@@ -4,7 +4,7 @@ import (
 	"net"
 	"testing"
 
-	"github.com/hacdias/webdav/v5/lib"
+	"github.com/hacdias/webdav/v6/internal/lib"
 	"github.com/stretchr/testify/require"
 )
 
@@ -15,8 +15,10 @@ func TestGetListenerIPv6(t *testing.T) {
 	}
 	require.NoError(t, probe.Close())
 
-	listener, err := getListener(&lib.Config{Address: "::1", Port: 0})
-	require.NoError(t, err)
-	require.Equal(t, "::1", listener.Addr().(*net.TCPAddr).IP.String())
-	require.NoError(t, listener.Close())
+	for _, addr := range []string{"::1", "[::1]"} {
+		listener, err := getListener(&lib.Config{Address: addr, Port: 0})
+		require.NoError(t, err)
+		require.Equal(t, "::1", listener.Addr().(*net.TCPAddr).IP.String())
+		require.NoError(t, listener.Close())
+	}
 }

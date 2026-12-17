@@ -2,9 +2,13 @@ package lib
 
 import (
 	"crypto/sha256"
+	"errors"
+	"io"
 	"net/http"
 	"os"
 	"path"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -24,12 +28,13 @@ type handlerUser struct {
 
 type Handler struct {
 	noPassword  bool
+	noSniff     bool
 	behindProxy bool
 	hsts        string
 	listing     Listing
 	user        *handlerUser
 	users       map[string]*handlerUser
-	// decoyHash is checked for unknown users and plaintext passwords, so all take as long to refuse.
+	// decoyHash is checked for unknown users, so they take as long to refuse as known ones.
 	decoyHash []byte
 }
 
@@ -43,6 +48,7 @@ func NewHandler(c *Config) (http.Handler, error) {
 
 	h := &Handler{
 		noPassword:  c.NoPassword,
+		noSniff:     c.NoSniff,
 		behindProxy: c.BehindProxy,
 		hsts:        c.HSTS,
 		listing:     c.Listing,
@@ -66,11 +72,36 @@ func NewHandler(c *Config) (http.Handler, error) {
 		zap.L().Warn("unprotected config: password check is disabled, only intended when delegating authentication to another service")
 	}
 
+	files := []string{c.configFile}
+	if c.TLS {
+		files = append(files, c.Key)
+	}
+	if c.Listing.Enabled {
+		files = append(files, c.Listing.HeaderFile, c.Listing.FooterFile)
+	}
+	for _, output := range c.Log.Outputs {
+		// Besides paths, log outputs can be stdout, stderr or a URL.
+		if output != "stdout" && output != "stderr" && !strings.Contains(output, "://") {
+			files = append(files, output)
+		}
+	}
+
+	for _, file := range files {
+		if file == "" {
+			continue
+		}
+
+		// The listing files are read relative to the working directory.
+		if file, err := filepath.Abs(file); err == nil && c.serves(file) {
+			zap.L().Warn("unprotected config: file is inside a served directory, so users may read or replace it", zap.String("file", file))
+		}
+	}
+
 	if c.CORS.Enabled {
 		return cors.New(cors.Options{
 			AllowCredentials:    c.CORS.Credentials,
 			AllowPrivateNetwork: c.CORS.AllowPrivateNetwork,
-			AllowedOrigins:      c.CORS.AllowedHosts,
+			AllowedOrigins:      c.CORS.AllowedOrigins,
 			AllowedMethods:      c.CORS.AllowedMethods,
 			AllowedHeaders:      c.CORS.AllowedHeaders,
 			ExposedHeaders:      c.CORS.ExposedHeaders,
@@ -166,10 +197,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if !h.noPassword && !user.checkPassword(password) {
-			if h.decoyHash != nil && !strings.HasPrefix(user.Password, "{bcrypt}") {
-				_ = bcrypt.CompareHashAndPassword(h.decoyHash, []byte(password))
-			}
-
 			// Log invalid password
 			lZap.Info("invalid password", zap.String("username", username))
 			http.Error(w, "Not authorized", http.StatusUnauthorized)
@@ -177,7 +204,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// Log successful authorization
-		lZap.Info("user authorized", zap.String("username", username))
+		lZap.Debug("user authorized", zap.String("username", username))
 	}
 
 	// Convert the HTTP request into an internal request type
@@ -199,6 +226,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	lZap.Debug("allowed & method & path", zap.Bool("allowed", allowed), zap.String("method", r.Method), zap.String("path", r.URL.Path))
 
 	if !allowed {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+
+	// The virtual root has no backing path, so its lock would cover every user's.
+	if r.Method == "LOCK" && user.useDirectories && req.path == "/" {
+		lZap.Info("denied a lock on the virtual root")
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
@@ -386,6 +420,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if r.Header.Get("Depth") == "" {
 				r.Header.Add("Depth", "1")
 			}
+		} else if typer, ok := info.(webdav.ContentTyper); ok && err == nil && h.noSniff {
+			// Upstream serves files with [http.ServeContent], which sniffs when no type is set.
+			if contentType, err := typer.ContentType(r.Context()); err == nil {
+				w.Header().Set("Content-Type", contentType)
+				w.Header().Set("X-Content-Type-Options", "nosniff")
+			}
 		}
 	}
 
@@ -399,8 +439,103 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Upstream ignores If-Match and If-None-Match on PUT.
+	preconditionsHold := func() bool {
+		if r.Header.Get("If-Match") == "" && r.Header.Get("If-None-Match") == "" {
+			return true
+		}
+
+		info, err := user.fs.Stat(r.Context(), req.path)
+		if etag, status, err := user.checkPreconditions(r, err == nil, info); err != nil {
+			if etag != "" {
+				w.Header().Set("ETag", etag)
+			}
+			http.Error(w, err.Error(), status)
+			return false
+		}
+
+		return true
+	}
+
+	// Checked before the body too, so a refused upload need not be sent.
+	if r.Method == "PUT" && !preconditionsHold() {
+		return
+	}
+
+	if r.Method == http.MethodPut && r.Body != http.NoBody {
+		// Upstream truncates the destination before reading the request body.
+		body, err := os.CreateTemp("", "webdav-put-*")
+		if err != nil {
+			lZap.Error("could not stage PUT body", zap.Error(err))
+			http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+			return
+		}
+		defer func() {
+			_ = body.Close()
+			_ = os.Remove(body.Name())
+		}()
+
+		_, err = io.Copy(body, r.Body)
+		// Writes to body fail with [os.PathError], so anything else is the client's.
+		if err != nil && !errors.As(err, new(*os.PathError)) {
+			lZap.Debug("incomplete PUT body", zap.Error(err))
+			http.Error(w, "incomplete PUT body", http.StatusBadRequest)
+			return
+		}
+		if err == nil {
+			_, err = body.Seek(0, io.SeekStart)
+		}
+		if err != nil {
+			lZap.Error("could not stage PUT body", zap.Error(err))
+			http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+			return
+		}
+		r.Body = body
+
+		// The destination may have been created or removed while reading the body.
+		if !user.Allowed(req, fileExists) {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+
+		if !preconditionsHold() {
+			return
+		}
+	}
+
 	// Keeps uploaded pages from acting with the viewer's credentials.
 	w.Header().Set("Content-Security-Policy", "sandbox")
+
+	// Excerpt from RFC4918, section 9.1:
+	//
+	//		In practice, support for infinite-depth requests MAY be disabled, due to
+	//		the performance and security concerns associated with this behavior.
+	//		Servers SHOULD treat a request without a Depth header as if a
+	//		"Depth: infinity" header was included.
+	//
+	// And from section 9.1.1:
+	//
+	//		403 Forbidden - A server MAY reject PROPFIND requests on collections with
+	//		depth header of "Infinity", in which case it SHOULD use this error with
+	//		the precondition code 'propfind-finite-depth' inside the error body.
+	if depth := r.Header.Get("Depth"); r.Method == "PROPFIND" && (depth == "" || strings.EqualFold(depth, "infinity")) {
+		if info, err := user.fs.Stat(r.Context(), req.path); err == nil && info.IsDir() {
+			w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="utf-8"?><D:error xmlns:D="DAV:"><D:propfind-finite-depth/></D:error>`))
+			return
+		}
+	}
+
+	// RFC 4918 lets the server pick a shorter timeout, so a crashed client's lock expires.
+	if r.Method == "LOCK" {
+		r.Header.Set("Timeout", capLockTimeout(r.Header.Get("Timeout")))
+	}
+
+	// Upstream decodes these XML bodies into memory whole.
+	if r.Method == "PROPFIND" || r.Method == "PROPPATCH" || r.Method == "LOCK" {
+		r.Body = http.MaxBytesReader(w, r.Body, maxXMLBody)
+	}
 
 	// Runs the WebDAV.
 	handler := user.handler
@@ -408,6 +543,38 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		handler.FileSystem = propfindFS{FileSystem: handler.FileSystem, infos: map[string]os.FileInfo{}}
 	}
 	handler.ServeHTTP(w, r)
+}
+
+// maxLockTimeout is the longest a lock lasts without a refresh, in seconds.
+const maxLockTimeout = 3600
+
+// maxXMLBody bounds request bodies upstream decodes as XML. Real ones are a few KB.
+const maxXMLBody = 1 << 20
+
+// capLockTimeout bounds the Timeout header of a LOCK, which upstream turns into a
+// lock that never expires when it is missing or Infinite. The grammar is case
+// insensitive and upstream is not, so the result is spelled canonically. Invalid
+// values are left for upstream to refuse.
+func capLockTimeout(header string) string {
+	const prefix = "Second-"
+
+	first, _, _ := strings.Cut(header, ",")
+	first = strings.TrimSpace(first)
+
+	seconds := uint64(maxLockTimeout)
+	switch {
+	case first == "" || strings.EqualFold(first, "Infinite"):
+	case len(first) > len(prefix) && strings.EqualFold(first[:len(prefix)], prefix):
+		n, err := strconv.ParseUint(first[len(prefix):], 10, 64)
+		if err != nil {
+			return header
+		}
+		seconds = min(n, maxLockTimeout)
+	default:
+		return header
+	}
+
+	return prefix + strconv.FormatUint(seconds, 10)
 }
 
 // getRequestLogger creates a zap.Logger using the request remote ip.

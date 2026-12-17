@@ -1,8 +1,11 @@
 package lib
 
 import (
+	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -26,6 +29,23 @@ func TestRuleMatchesFolding(t *testing.T) {
 
 	// A sibling merely starting with the same characters stays unaffected.
 	require.False(t, rule.Matches("/public/x.txt", true))
+}
+
+func TestRuleMatchesWholeSegments(t *testing.T) {
+	t.Parallel()
+
+	rule := &Rule{Path: "/alice"}
+	for _, caseInsensitive := range []bool{false, true} {
+		require.True(t, rule.Matches("/alice", caseInsensitive))
+		require.True(t, rule.Matches("/alice/", caseInsensitive))
+		require.True(t, rule.Matches("/alice/x.txt", caseInsensitive))
+		require.False(t, rule.Matches("/alice-private/x.txt", caseInsensitive))
+		require.False(t, rule.Matches("/alice.bak", caseInsensitive))
+	}
+
+	require.True(t, rule.Matches("/ALICE/x.txt", true))
+	require.False(t, rule.Matches("/ALICE-private/x.txt", true))
+	require.True(t, (&Rule{Path: "/"}).Matches("/alice", false))
 }
 
 func TestRuleMatchesNormalization(t *testing.T) {
@@ -95,6 +115,67 @@ func TestFlipCase(t *testing.T) {
 	require.False(t, ok)
 }
 
+// TestCaseInsensitiveFSIgnoresParent covers a directory whose own name the
+// parent resolves in either case, here through a link, while it does not.
+func TestCaseInsensitiveFSMissingDirectory(t *testing.T) {
+	t.Parallel()
+
+	require.True(t, caseInsensitiveFS(filepath.Join(t.TempDir(), "missing")))
+}
+
+func TestCaseInsensitiveFSIgnoresParent(t *testing.T) {
+	t.Parallel()
+
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "data")
+	require.NoError(t, os.Mkdir(dir, 0775))
+
+	if err := os.Symlink("data", filepath.Join(parent, "Data")); err != nil {
+		t.Skip("needs a case-sensitive file system with links")
+	}
+
+	// Empty, so the probe creates a name, which it must not leave behind.
+	require.False(t, caseInsensitiveFS(dir))
+
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Empty(t, entries)
+
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "file.txt"), nil, 0664))
+	require.False(t, caseInsensitiveFS(dir))
+}
+
+// TestCaseInsensitiveFSProbesInsideDirectory covers a directory resolving names
+// unlike its parent, as a case-insensitive mount on a case-sensitive host does.
+func TestCaseInsensitiveFSProbesInsideDirectory(t *testing.T) {
+	t.Parallel()
+
+	if runtime.GOOS != "windows" {
+		t.Skip("only Windows sets case sensitivity per directory")
+	}
+
+	setCaseSensitive := func(dir, state string) {
+		t.Helper()
+		if out, err := exec.Command("fsutil", "file", "setCaseSensitiveInfo", dir, state).CombinedOutput(); err != nil {
+			t.Skipf("per-directory case sensitivity is unavailable: %s", out)
+		}
+	}
+
+	// The flag only changes on an empty directory, and new ones inherit it.
+	parent := filepath.Join(t.TempDir(), "parent")
+	require.NoError(t, os.Mkdir(parent, 0775))
+	setCaseSensitive(parent, "enable")
+
+	dir := filepath.Join(parent, "data")
+	require.NoError(t, os.Mkdir(dir, 0775))
+	setCaseSensitive(dir, "disable")
+
+	require.True(t, caseInsensitiveFS(dir))
+
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "secret.txt"), nil, 0664))
+	require.True(t, caseInsensitiveFS(dir))
+}
+
 func TestRuleMatchesRegexFolding(t *testing.T) {
 	t.Parallel()
 
@@ -112,4 +193,18 @@ func TestRuleMatchesRegexFolding(t *testing.T) {
 	upper := &Rule{Regex: regexp.MustCompile("^/Secret/")}
 	require.True(t, upper.Matches("/Secret/flag.txt", true))
 	require.False(t, upper.Matches("/public/flag.txt", true))
+}
+
+func TestRuleMatchesRegexCleanPath(t *testing.T) {
+	t.Parallel()
+
+	// A collection is matched the same with or without the trailing slash, as listings name it.
+	rule := &Rule{Regex: regexp.MustCompile("^/secret/")}
+	require.False(t, rule.Matches("/secret", false))
+	require.False(t, rule.Matches("/secret/", false))
+	require.True(t, rule.Matches("/secret/flag.txt", false))
+
+	both := &Rule{Regex: regexp.MustCompile("^/secret(/|$)")}
+	require.True(t, both.Matches("/secret", false))
+	require.True(t, both.Matches("/secret/", false))
 }

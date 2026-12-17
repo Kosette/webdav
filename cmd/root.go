@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/coreos/go-systemd/v22/activation"
-	"github.com/hacdias/webdav/v5/lib"
+	"github.com/hacdias/webdav/v6/internal/lib"
 	"github.com/spf13/cobra"
 	"go.uber.org/zap"
 )
@@ -24,8 +24,8 @@ func init() {
 	flags.StringP("address", "a", lib.DefaultAddress, "address to listen on")
 	flags.IntP("port", "p", lib.DefaultPort, "port to listen on")
 	flags.BoolP("tls", "t", lib.DefaultTLS, "enable TLS")
-	flags.String("cert", lib.DefaultCert, "path to TLS certificate")
-	flags.String("key", lib.DefaultKey, "path to TLS key")
+	flags.String("cert", "", "path to TLS certificate")
+	flags.String("key", "", "path to TLS key")
 	flags.StringP("prefix", "P", lib.DefaultPrefix, "URL path prefix")
 }
 
@@ -35,8 +35,9 @@ var rootCmd = &cobra.Command{
 	Long: `If you don't set "config", it will look for a configuration file called
 config.{json, toml, yaml, yml} in the following directories:
 
-- ./
 - /etc/webdav/
+- the directory of the webdav binary
+- ./
 
 The precedence of the configuration values are as follows:
 
@@ -145,7 +146,8 @@ func getListener(cfg *lib.Config) (net.Listener, error) {
 		address = cfg.Address[5:]
 		network = "unix"
 	} else {
-		address = net.JoinHostPort(cfg.Address, strconv.Itoa(cfg.Port))
+		// Accept both "::1" and "[::1]", the form that worked before JoinHostPort.
+		address = net.JoinHostPort(strings.Trim(cfg.Address, "[]"), strconv.Itoa(cfg.Port))
 		network = "tcp"
 	}
 

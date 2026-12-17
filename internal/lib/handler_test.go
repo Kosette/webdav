@@ -1,8 +1,10 @@
 package lib
 
 import (
+	"bufio"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/studio-b12/gowebdav"
@@ -86,12 +89,42 @@ func TestServerDefaults(t *testing.T) {
 	require.ErrorContains(t, client.Write("/foo.txt", []byte("hello world 2"), 0666), "403")
 }
 
+func TestServerCORSConditionalPut(t *testing.T) {
+	t.Parallel()
+
+	dir := makeTestDirectory(t, map[string][]byte{"a.txt": []byte("a")})
+
+	srv := makeTestServer(t, fmt.Sprintf("directory: %s\ncors:\n  enabled: true\n  allowed_origins: ['https://a.example']", dir))
+	defer srv.Close()
+
+	req, err := http.NewRequest(http.MethodOptions, srv.URL+"/a.txt", nil)
+	require.NoError(t, err)
+	req.Header.Set("Origin", "https://a.example")
+	req.Header.Set("Access-Control-Request-Method", "PUT")
+	req.Header.Set("Access-Control-Request-Headers", "if-match, if-none-match")
+
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	require.Equal(t, "https://a.example", resp.Header.Get("Access-Control-Allow-Origin"))
+
+	req, err = http.NewRequest(http.MethodGet, srv.URL+"/a.txt", nil)
+	require.NoError(t, err)
+	req.Header.Set("Origin", "https://a.example")
+
+	resp, err = http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	require.True(t, strings.EqualFold("ETag", resp.Header.Get("Access-Control-Expose-Headers")))
+}
+
 func TestServerCORSPrivateNetwork(t *testing.T) {
 	t.Parallel()
 
 	srv := makeTestServer(t, `
 cors:
   enabled: true
+  allowed_origins: ['*']
   allow_private_network: true`)
 	defer srv.Close()
 
@@ -132,7 +165,7 @@ directory: %s
 prefix: %s
 users:
   - username: basic
-    password: basic
+    password: '{bcrypt}$2a$04$np7ILlaXzISo/C0I.XFGr.HhSwn67Fc5KhRpnPv3.CVOVB.HNJY7C'
 `, dir, tc.prefix))
 			defer srv.Close()
 
@@ -272,6 +305,156 @@ func TestServerPutContentRangePartialUpdate(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join(dir, "foo.txt"))
 	require.NoError(t, err)
 	require.Equal(t, "hello DAVld", string(data))
+}
+
+func TestServerInterruptedPut(t *testing.T) {
+	t.Parallel()
+
+	dir := makeTestDirectory(t, map[string][]byte{"foo.txt": []byte("original contents")})
+	srv := makeTestServer(t, "directory: "+dir+"\npermissions: CRUD")
+	defer srv.Close()
+
+	addr := srv.Listener.Addr().(*net.TCPAddr)
+	conn, err := net.DialTCP("tcp", nil, addr)
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+	require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
+
+	_, err = fmt.Fprintf(conn, "PUT /foo.txt HTTP/1.1\r\nHost: %s\r\nContent-Length: 1000\r\n\r\npartial", addr)
+	require.NoError(t, err)
+	require.NoError(t, conn.CloseWrite())
+
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+
+	data, err := os.ReadFile(filepath.Join(dir, "foo.txt"))
+	require.NoError(t, err)
+	require.Equal(t, "original contents", string(data))
+	require.Equal(t, http.StatusBadRequest, resp.StatusCode)
+}
+
+func TestServerPutTargetCreatedElsewhere(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name, permissions, header string
+		// during creates the target while the body is in flight, rather than before the request.
+		during bool
+		status int
+	}{
+		{"If-None-Match before", "CRUD", "If-None-Match: *\r\n", false, http.StatusPreconditionFailed},
+		{"If-None-Match during", "CRUD", "If-None-Match: *\r\n", true, http.StatusPreconditionFailed},
+		{"create only during", "CR", "", true, http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := makeTestDirectory(t, map[string][]byte{})
+			srv := makeTestServer(t, "directory: "+dir+"\npermissions: "+tc.permissions)
+			defer srv.Close()
+
+			create := func() {
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "a.txt"), []byte("theirs"), 0o644))
+			}
+			if !tc.during {
+				create()
+			}
+
+			conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+			require.NoError(t, err)
+			defer func() { _ = conn.Close() }()
+			require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
+			br := bufio.NewReader(conn)
+
+			// The server answers 100 Continue once the handler reads the body, so
+			// a refusal before it spares the client sending the body.
+			_, err = fmt.Fprintf(conn, "PUT /a.txt HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\nExpect: 100-continue\r\n%s\r\n", tc.header)
+			require.NoError(t, err)
+			resp, err := http.ReadResponse(br, nil)
+			require.NoError(t, err)
+
+			if tc.during {
+				require.Equal(t, http.StatusContinue, resp.StatusCode)
+				create()
+				_, err = conn.Write([]byte("new"))
+				require.NoError(t, err)
+				resp, err = http.ReadResponse(br, nil)
+				require.NoError(t, err)
+			}
+			defer func() { _ = resp.Body.Close() }()
+			require.Equal(t, tc.status, resp.StatusCode)
+
+			data, err := os.ReadFile(filepath.Join(dir, "a.txt"))
+			require.NoError(t, err)
+			require.Equal(t, "theirs", string(data))
+		})
+	}
+}
+
+func TestServerPutPreconditions(t *testing.T) {
+	t.Parallel()
+
+	dir := makeTestDirectory(t, map[string][]byte{"a.txt": []byte("old")})
+
+	srv := makeTestServer(t, fmt.Sprintf("directory: %s\npermissions: CRUD", dir))
+	defer srv.Close()
+
+	put := func(path string, headers map[string]string) int {
+		code, _ := doRequest(t, "PUT", srv.URL+path, "", "", headers, "new")
+		return code
+	}
+
+	require.Equal(t, http.StatusPreconditionFailed, put("/a.txt", map[string]string{"If-None-Match": "*"}))
+	require.Equal(t, http.StatusPreconditionFailed, put("/a.txt", map[string]string{"If-Match": `"stale"`}))
+	require.Equal(t, http.StatusPreconditionFailed, put("/b.txt", map[string]string{"If-Match": "*"}))
+
+	data, err := os.ReadFile(filepath.Join(dir, "a.txt"))
+	require.NoError(t, err)
+	require.Equal(t, "old", string(data))
+
+	// The ETag a client was handed lets its update through.
+	resp, err := http.Head(srv.URL + "/a.txt")
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+
+	require.Equal(t, http.StatusCreated, put("/a.txt", map[string]string{"If-Match": resp.Header.Get("ETag")}))
+	require.Equal(t, http.StatusCreated, put("/c.txt", map[string]string{"If-None-Match": "*"}))
+}
+
+func TestServerPartialUpdateHidesTempPath(t *testing.T) {
+	dir := makeTestDirectory(t, map[string][]byte{"a.txt": []byte("a")})
+
+	srv := makeTestServer(t, fmt.Sprintf("directory: %s\npermissions: CRUD", dir))
+	defer srv.Close()
+
+	missing := filepath.Join(t.TempDir(), "missing")
+	for _, name := range []string{"TMPDIR", "TMP", "TEMP"} {
+		t.Setenv(name, missing)
+	}
+
+	code, body := doRequest(t, "PATCH", srv.URL+"/a.txt", "", "", map[string]string{
+		"Content-Type":   "application/x-sabredav-partialupdate",
+		"X-Update-Range": "bytes=0-0",
+	}, "b")
+	require.Equal(t, http.StatusMethodNotAllowed, code)
+	require.NotContains(t, body, missing)
+}
+
+func TestServerPartialUpdateHidesPaths(t *testing.T) {
+	t.Parallel()
+
+	dir := makeTestDirectory(t, map[string][]byte{})
+
+	srv := makeTestServer(t, fmt.Sprintf("directory: %s\npermissions: CRUD", dir))
+	defer srv.Close()
+
+	code, body := doRequest(t, "PATCH", srv.URL+"/missing/file", "", "", map[string]string{
+		"Content-Type":   "application/x-sabredav-partialupdate",
+		"X-Update-Range": "append",
+	}, "x")
+	require.Equal(t, http.StatusConflict, code)
+	require.NotContains(t, body, dir)
 }
 
 func TestServerPartialUpdateErrors(t *testing.T) {
@@ -643,24 +826,13 @@ permissions: CRUD
 
 users:
   - username: basic
-    password: basic
-  - username: bcrypt
-    password: "{bcrypt}$2a$12$222dfz8Nweoyvy8OwI8.me9nfaRfuz8lqGkiiYSMH1lLMHO26qWom"
+    password: '{bcrypt}$2a$04$np7ILlaXzISo/C0I.XFGr.HhSwn67Fc5KhRpnPv3.CVOVB.HNJY7C'
 `, dir))
 
-	t.Run("Basic Auth (Plaintext)", func(t *testing.T) {
+	t.Run("Basic Auth", func(t *testing.T) {
 		t.Parallel()
 
 		client := gowebdav.NewClient(srv.URL, "basic", "basic")
-
-		files, err := client.ReadDir("/")
-		require.NoError(t, err)
-		require.Len(t, files, 2)
-	})
-
-	t.Run("Basic Auth (BCrypt)", func(t *testing.T) {
-		t.Parallel()
-		client := gowebdav.NewClient(srv.URL, "bcrypt", "bcrypt")
 
 		files, err := client.ReadDir("/")
 		require.NoError(t, err)
@@ -699,7 +871,7 @@ func TestServerAuthenticationNoPassword(t *testing.T) {
 
 	srv := makeTestServer(t, fmt.Sprintf(`
 directory: %s
-noPassword: true
+no_password: true
 permissions: CRUD
 
 users:
@@ -743,7 +915,7 @@ permissions: CRUD
 
 users:
   - username: basic
-    password: basic
+    password: '{bcrypt}$2a$04$np7ILlaXzISo/C0I.XFGr.HhSwn67Fc5KhRpnPv3.CVOVB.HNJY7C'
     rules:
     - regex: "^.+.js$"
       permissions: R
@@ -825,7 +997,7 @@ permissions: none
 
 users:
   - username: basic
-    password: basic
+    password: '{bcrypt}$2a$04$np7ILlaXzISo/C0I.XFGr.HhSwn67Fc5KhRpnPv3.CVOVB.HNJY7C'
     rules:
     - regex: "^.+.js$"
       permissions: R
@@ -874,7 +1046,7 @@ prefix: /prefix
 
 users:
   - username: basic
-    password: basic
+    password: '{bcrypt}$2a$04$np7ILlaXzISo/C0I.XFGr.HhSwn67Fc5KhRpnPv3.CVOVB.HNJY7C'
     rules:
     - regex: "^.+.js$"
       permissions: R
@@ -1114,10 +1286,10 @@ permissions: CR
 
 users:
   - username: a
-    password: a
+    password: '{bcrypt}$2a$04$.YVze4CyAyXukwJekpsmVeMxBrxIWhm05FL0ID0Y1C9M37HjqtUrm'
     directory: %s/a
   - username: b
-    password: b
+    password: '{bcrypt}$2a$04$BQ.geyOyIA0vT6vxe9yPduVqBgbU6Ff5xqLvnMdzZ.wOvSWcXGu4u'
     directory: %s/b
     permissions: R
 `, dir, dir, dir))
@@ -1422,6 +1594,53 @@ rules:
 	require.Equal(t, http.StatusForbidden, do(t, "PROPFIND", grantSrv.URL+"/pub"))
 }
 
+// TestServerRulesRegexTrailingSlash covers a regex anchored at the end of a file
+// name being evaded by a trailing slash, which the file system drops.
+func TestServerRulesRegexTrailingSlash(t *testing.T) {
+	t.Parallel()
+
+	dir := makeTestDirectory(t, map[string][]byte{
+		"project/.env":    []byte("secret"),
+		"www/index.php":   []byte("old"),
+		"stage/shell.php": []byte("new"),
+	})
+
+	srv := makeTestServer(t, fmt.Sprintf(`
+directory: %s
+permissions: CRUD
+rules:
+  - regex: '^/www/.*\.php$'
+    permissions: R
+  - regex: '\.env$'
+    permissions: none
+`, dir))
+	defer srv.Close()
+
+	for _, path := range []string{"/project/.env", "/project/.env/", "/project/.env/."} {
+		for _, method := range []string{"GET", "PUT", "DELETE"} {
+			code, _ := doRequest(t, method, srv.URL+path, "", "", nil, "")
+			require.Equal(t, http.StatusForbidden, code, method, path)
+		}
+	}
+
+	for _, path := range []string{"/www/index.php/", "/www/shell.php/"} {
+		code, _ := doRequest(t, "PUT", srv.URL+path, "", "", nil, "written")
+		require.Equal(t, http.StatusForbidden, code, path)
+
+		code, _ = doRequest(t, "COPY", srv.URL+"/stage/shell.php", "", "", map[string]string{"Destination": srv.URL + path}, "")
+		require.Equal(t, http.StatusForbidden, code, path)
+	}
+
+	data, err := os.ReadFile(filepath.Join(dir, "project", ".env"))
+	require.NoError(t, err)
+	require.Equal(t, "secret", string(data))
+
+	data, err = os.ReadFile(filepath.Join(dir, "www", "index.php"))
+	require.NoError(t, err)
+	require.Equal(t, "old", string(data))
+	require.NoFileExists(t, filepath.Join(dir, "www", "shell.php"))
+}
+
 // doRequest sends a raw request, for what gowebdav does not expose directly.
 // An empty username sends no credentials.
 func doRequest(t *testing.T, method, url, username, password string, headers map[string]string, body string) (int, string) {
@@ -1502,8 +1721,8 @@ rules:
     permissions: CRUD
 users:
   - username: basic
-    password: basic
-    rulesBehavior: append
+    password: '{bcrypt}$2a$04$np7ILlaXzISo/C0I.XFGr.HhSwn67Fc5KhRpnPv3.CVOVB.HNJY7C'
+    rules_behavior: append
     rules:
       - path: "/data/secret/"
         permissions: none`,
@@ -1541,6 +1760,97 @@ users:
 			require.NoFileExists(t, filepath.Join(dir, "data", "copied", "flag.txt"))
 		})
 	}
+}
+
+func TestServerNoSniffGet(t *testing.T) {
+	t.Parallel()
+
+	dir := makeTestDirectory(t, map[string][]byte{"page": []byte("<html><body>hi</body></html>"), "a.css": []byte("a {}")})
+
+	get := func(noSniff bool, name string) http.Header {
+		srv := makeTestServer(t, fmt.Sprintf("directory: %s\nno_sniff: %t", dir, noSniff))
+		defer srv.Close()
+
+		resp, err := http.Get(srv.URL + "/" + name)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+		return resp.Header
+	}
+
+	require.Equal(t, "text/html; charset=utf-8", get(false, "page").Get("Content-Type"))
+
+	header := get(true, "page")
+	require.Equal(t, "application/octet-stream", header.Get("Content-Type"))
+	require.Equal(t, "nosniff", header.Get("X-Content-Type-Options"))
+
+	require.Equal(t, "text/css; charset=utf-8", get(true, "a.css").Get("Content-Type"))
+}
+
+func TestServerXMLBodyLimit(t *testing.T) {
+	t.Parallel()
+
+	dir := makeTestDirectory(t, map[string][]byte{"a.txt": []byte("a")})
+
+	srv := makeTestServer(t, fmt.Sprintf("directory: %s\npermissions: CRUD", dir))
+	defer srv.Close()
+
+	propfind := func(props int) int {
+		body := `<D:propfind xmlns:D="DAV:"><D:prop>` + strings.Repeat("<D:x/>", props) + `</D:prop></D:propfind>`
+		code, _ := doRequest(t, "PROPFIND", srv.URL+"/a.txt", "", "", map[string]string{"Depth": "0"}, body)
+		return code
+	}
+
+	require.Equal(t, http.StatusMultiStatus, propfind(1000))
+	require.Equal(t, http.StatusBadRequest, propfind(maxXMLBody/6+1))
+}
+
+func TestServerLockTimeoutCapped(t *testing.T) {
+	t.Parallel()
+
+	dir := makeTestDirectory(t, map[string][]byte{"0.txt": nil, "1.txt": nil, "2.txt": nil, "3.txt": nil, "4.txt": nil, "5.txt": nil})
+
+	srv := makeTestServer(t, fmt.Sprintf("directory: %s\npermissions: CRUD", dir))
+	defer srv.Close()
+
+	for i, tc := range []struct{ timeout, want string }{
+		{"", "Second-3600"},
+		{"Infinite, Second-60", "Second-3600"},
+		{"Second-99999", "Second-3600"},
+		{"Second-60", "Second-60"},
+		{"infinite", "Second-3600"},
+		{"second-60", "Second-60"},
+	} {
+		headers := map[string]string{}
+		if tc.timeout != "" {
+			headers["Timeout"] = tc.timeout
+		}
+
+		code, body := doRequest(t, "LOCK", fmt.Sprintf("%s/%d.txt", srv.URL, i), "", "", headers, exclusiveWriteLock)
+		require.Equal(t, http.StatusOK, code, tc.timeout)
+		require.Contains(t, body, "<D:timeout>"+tc.want+"</D:timeout>", tc.timeout)
+	}
+}
+
+func TestServerPropfindFiniteDepth(t *testing.T) {
+	t.Parallel()
+
+	dir := makeTestDirectory(t, map[string][]byte{"sub/file.txt": []byte("file")})
+
+	srv := makeTestServer(t, "directory: "+dir)
+	defer srv.Close()
+
+	for _, headers := range []map[string]string{nil, {"Depth": "infinity"}, {"Depth": "INFINITY"}} {
+		code, body := doRequest(t, "PROPFIND", srv.URL+"/sub", "", "", headers, "")
+		require.Equal(t, http.StatusForbidden, code, headers)
+		require.Contains(t, body, "<D:propfind-finite-depth/>")
+	}
+
+	// A file has nothing below it, and finite depths list as before.
+	code, _ := doRequest(t, "PROPFIND", srv.URL+"/sub/file.txt", "", "", nil, "")
+	require.Equal(t, http.StatusMultiStatus, code)
+
+	code, _ = doRequest(t, "PROPFIND", srv.URL+"/sub", "", "", map[string]string{"Depth": "1"}, "")
+	require.Equal(t, http.StatusMultiStatus, code)
 }
 
 // TestServerRulesCollectionGrantedByEnclosingRule guards the other direction: a
@@ -1590,7 +1900,7 @@ rules:
 	require.Equal(t, http.StatusForbidden, code)
 
 	// Enumerating the parent must not report the denied descendant.
-	code, body := doRequest(t, "PROPFIND", srv.URL+"/secret", "", "", map[string]string{"Depth": "infinity"}, "")
+	code, body := doRequest(t, "PROPFIND", srv.URL+"/secret", "", "", map[string]string{"Depth": "1"}, "")
 	require.Equal(t, http.StatusMultiStatus, code)
 	require.NotContains(t, body, "flag.txt")
 	require.Contains(t, body, "public-note.txt")
@@ -1968,10 +2278,10 @@ directory: %s
 permissions: none
 users:
   - username: reader
-    password: reader
+    password: '{bcrypt}$2a$04$qeAJ91L.A.Z.w98rmeIvmenXerRkXdAcJFfnoM85mjGnbajK8sDUm'
     permissions: R
   - username: writer
-    password: writer
+    password: '{bcrypt}$2a$04$XjPtun9EzAuqQV78EZu3NudWUUEO/l.VD94msbNAwZlC54.YEI4lm'
     permissions: CRUD
 `, dir))
 	defer srv.Close()
@@ -2012,12 +2322,12 @@ directory: %s
 permissions: none
 users:
   - username: alice
-    password: alice
+    password: '{bcrypt}$2a$04$fFj3eM3V9dDE/2R7.Luc9OMDuO0YCjS6VtKxVujY21MwGJ3UMhss2'
     rules:
       - path: /a/
         permissions: CRUD
   - username: bob
-    password: bob
+    password: '{bcrypt}$2a$04$LH8Pc1ZiUB9Uw6SrCGlwROE1YjuXnug4CLvfuCkejfLGtrhDNo8K.'
     rules:
       - path: /b/
         permissions: CRUD
@@ -2050,6 +2360,93 @@ users:
 
 	code, _ = doRequest(t, "UNLOCK", srv.URL+"/a/doc.txt", "alice", "alice", map[string]string{"Lock-Token": "<" + alice + ">"}, "")
 	require.Equal(t, http.StatusNoContent, code)
+}
+
+// TestServerLockNamesStayInsideDirectory covers lock names built from the path
+// as sent: dot segments locked a path above the user's directory, covering
+// other users, while the file written through them went unchecked.
+func TestServerLockNamesStayInsideDirectory(t *testing.T) {
+	t.Parallel()
+
+	dir := makeTestDirectory(t, map[string][]byte{
+		"alice/note.txt": []byte("alice"),
+		"bob/report.txt": []byte("bob"),
+	})
+
+	srv := makeTestServer(t, fmt.Sprintf(`
+permissions: none
+users:
+  - username: alice
+    password: '{bcrypt}$2a$04$fFj3eM3V9dDE/2R7.Luc9OMDuO0YCjS6VtKxVujY21MwGJ3UMhss2'
+    directory: %s
+    permissions: CRUD
+  - username: bob
+    password: '{bcrypt}$2a$04$LH8Pc1ZiUB9Uw6SrCGlwROE1YjuXnug4CLvfuCkejfLGtrhDNo8K.'
+    directory: %s
+    permissions: CRUD
+`, filepath.Join(dir, "alice"), filepath.Join(dir, "bob")))
+	defer srv.Close()
+
+	do := func(username, method, path string, headers map[string]string, body string) int {
+		t.Helper()
+		code, _ := doRequest(t, method, srv.URL+path, username, username, headers, body)
+		return code
+	}
+
+	// This locks alice's own root, so bob is not locked out of his.
+	require.Equal(t, http.StatusOK, do("alice", "LOCK", "/x/../../..", map[string]string{"Timeout": "Infinite"}, exclusiveWriteLock))
+	require.Equal(t, http.StatusCreated, do("bob", "PUT", "/new.txt", nil, "written"))
+
+	// A lock holds against the same file named through dot segments.
+	require.Equal(t, http.StatusOK, do("bob", "LOCK", "/report.txt", map[string]string{"Depth": "0"}, exclusiveWriteLock))
+	for _, path := range []string{"/report.txt", "/../report.txt", "/%2e%2e/report.txt"} {
+		require.Equal(t, http.StatusLocked, do("bob", "PUT", path, nil, "written"), path)
+		require.Equal(t, http.StatusLocked, do("bob", "DELETE", path, nil, ""), path)
+	}
+
+	data, err := os.ReadFile(filepath.Join(dir, "bob", "report.txt"))
+	require.NoError(t, err)
+	require.Equal(t, "bob", string(data))
+}
+
+// TestServerMultiDirectoriesRootLock covers a lock on the virtual root, which
+// has no backing path and covered every user's directory.
+func TestServerMultiDirectoriesRootLock(t *testing.T) {
+	t.Parallel()
+
+	docs := makeTestDirectory(t, map[string][]byte{"a.txt": []byte("a")})
+	other := makeTestDirectory(t, map[string][]byte{"b.txt": []byte("b")})
+
+	srv := makeTestServer(t, fmt.Sprintf(`
+permissions: none
+users:
+  - username: carol
+    password: '{bcrypt}$2a$04$HU/mHniQ5pjHQLF0LbUZVeTzYS4zASlMDGNyhIFCq/LRyPIe.WBZ6'
+    permissions: CRUD
+    directories:
+      - name: docs
+        path: %s
+  - username: bob
+    password: '{bcrypt}$2a$04$LH8Pc1ZiUB9Uw6SrCGlwROE1YjuXnug4CLvfuCkejfLGtrhDNo8K.'
+    directory: %s
+    permissions: CRUD
+`, docs, other))
+	defer srv.Close()
+
+	for _, path := range []string{"/", "/docs/.."} {
+		code, _ := doRequest(t, "LOCK", srv.URL+path, "carol", "carol", nil, exclusiveWriteLock)
+		require.Equal(t, http.StatusForbidden, code, path)
+	}
+
+	code, _ := doRequest(t, "PUT", srv.URL+"/b.txt", "bob", "bob", nil, "written")
+	require.Equal(t, http.StatusCreated, code)
+
+	// A mount still locks.
+	code, _ = doRequest(t, "LOCK", srv.URL+"/docs", "carol", "carol", nil, exclusiveWriteLock)
+	require.Equal(t, http.StatusOK, code)
+
+	code, _ = doRequest(t, "PUT", srv.URL+"/docs/a.txt", "carol", "carol", nil, "written")
+	require.Equal(t, http.StatusLocked, code)
 }
 
 // TestServerMoveSubmittingSourceToken covers a MOVE that submits only the

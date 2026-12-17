@@ -3,6 +3,7 @@ package lib
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -32,23 +33,27 @@ func (r *Rule) Validate() error {
 }
 
 // Matches checks if [Rule] matches the given path. When caseInsensitive is set
-// the backing file system ignores case, so this must too. A regex is tried
-// against the folded path as well as the path as written, which only widens it
-// to spellings naming the same file.
+// the backing file system ignores case, so this must too. A regex is matched
+// without the trailing slash the file system drops, as listings do, and is tried
+// against the folded path as well, which only widens it to spellings naming the
+// same file.
 func (r *Rule) Matches(path string, caseInsensitive bool) bool {
 	if r.Regex != nil {
-		if caseInsensitive {
-			return r.Regex.MatchString(path) || r.Regex.MatchString(foldPath(path))
-		}
-
-		return r.Regex.MatchString(path)
+		path = cleanName(path)
+		return r.Regex.MatchString(path) || caseInsensitive && r.Regex.MatchString(foldPath(path))
 	}
 
 	if caseInsensitive {
-		return strings.HasPrefix(foldPath(path), foldPath(r.Path))
+		return underPath(foldPath(path), foldPath(r.Path))
 	}
 
-	return strings.HasPrefix(path, r.Path)
+	return underPath(path, r.Path)
+}
+
+// underPath reports whether path is rule or inside it, matching whole segments
+// so that "/alice" does not cover "/alice-private".
+func underPath(path, rule string) bool {
+	return strings.HasPrefix(path, rule) && (strings.HasSuffix(rule, "/") || len(path) == len(rule) || path[len(rule)] == '/')
 }
 
 // matchesCollection checks if [Rule] names path as the collection it governs,
@@ -78,7 +83,7 @@ type UserPermissions struct {
 	Directories   DirectoryMounts
 	Permissions   Permissions
 	Rules         []*Rule
-	RulesBehavior RulesBehavior
+	RulesBehavior RulesBehavior `mapstructure:"rules_behavior"`
 
 	directoryExplicit   bool
 	directoriesExplicit bool
@@ -162,10 +167,15 @@ func (p *UserPermissions) Validate() error {
 		return fmt.Errorf("invalid permissions: %w", err)
 	}
 
+	// Mounts may be missing, such as a disk not plugged in.
 	if p.useDirectories || len(p.Directories) > 0 {
 		if err := (&p.Directories).Validate(); err != nil {
 			return fmt.Errorf("invalid permissions: %w", err)
 		}
+	} else if info, err := os.Stat(p.Directory); err != nil {
+		return fmt.Errorf("invalid permissions: %w", err)
+	} else if !info.IsDir() {
+		return fmt.Errorf("invalid permissions: %s is not a directory", p.Directory)
 	}
 
 	p.caseInsensitive = p.hasCaseInsensitiveBacking()
