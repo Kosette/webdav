@@ -7,12 +7,17 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"golang.org/x/text/unicode/norm"
 )
 
 type Rule struct {
 	Permissions Permissions
 	Path        string
 	Regex       *regexp.Regexp
+
+	foldRegex  *regexp.Regexp
+	foldedPath string
 }
 
 func (r *Rule) Validate() error {
@@ -27,6 +32,15 @@ func (r *Rule) Validate() error {
 	// Rules match cleaned request paths, so they are cleaned the same way.
 	if r.Path != "" {
 		r.Path = cleanPath(r.Path)
+		r.foldedPath = foldPath(r.Path)
+	}
+
+	// Folding the path alone cannot match a pattern written with upper case.
+	if r.Regex != nil {
+		var err error
+		if r.foldRegex, err = regexp.Compile("(?i)" + r.Regex.String()); err != nil {
+			return fmt.Errorf("invalid rule: %w", err)
+		}
 	}
 
 	return nil
@@ -34,17 +48,23 @@ func (r *Rule) Validate() error {
 
 // Matches checks if [Rule] matches the given path. When caseInsensitive is set
 // the backing file system ignores case, so this must too. A regex is matched
-// without the trailing slash the file system drops, as listings do, and is tried
-// against the folded path as well, which only widens it to spellings naming the
-// same file.
+// without the trailing slash the file system drops, as listings do. Ignoring
+// case it is also tried against the folded path, which only widens it to
+// spellings naming the same file.
 func (r *Rule) Matches(path string, caseInsensitive bool) bool {
 	if r.Regex != nil {
 		path = cleanName(path)
-		return r.Regex.MatchString(path) || caseInsensitive && r.Regex.MatchString(foldPath(path))
+		if caseInsensitive {
+			// Folding turns ß into ss, which a pattern written with ß only meets in NFC.
+			return r.foldRegex.MatchString(path) || r.foldRegex.MatchString(norm.NFC.String(path)) ||
+				r.foldRegex.MatchString(foldPath(path))
+		}
+
+		return r.Regex.MatchString(path)
 	}
 
 	if caseInsensitive {
-		return underPath(foldPath(path), foldPath(r.Path))
+		return underPath(foldPath(path), r.foldedPath)
 	}
 
 	return underPath(path, r.Path)
@@ -65,7 +85,7 @@ func (r *Rule) matchesCollection(path string, caseInsensitive bool) bool {
 	}
 
 	if caseInsensitive {
-		return foldPath(path) == foldPath(strings.TrimSuffix(r.Path, "/"))
+		return foldPath(path) == strings.TrimSuffix(r.foldedPath, "/")
 	}
 
 	return path == strings.TrimSuffix(r.Path, "/")
@@ -168,7 +188,7 @@ func (p *UserPermissions) Validate() error {
 	}
 
 	// Mounts may be missing, such as a disk not plugged in.
-	if p.useDirectories || len(p.Directories) > 0 {
+	if p.useDirectories {
 		if err := (&p.Directories).Validate(); err != nil {
 			return fmt.Errorf("invalid permissions: %w", err)
 		}
@@ -200,7 +220,7 @@ func (p *UserPermissions) Validate() error {
 // regardless of case. Mounts spread over volumes that differ all fold, which
 // keeps deny rules effective on the case-insensitive ones.
 func (p *UserPermissions) hasCaseInsensitiveBacking() bool {
-	if p.useDirectories || len(p.Directories) > 0 {
+	if p.useDirectories {
 		for _, mount := range p.Directories {
 			if caseInsensitiveFS(mount.Path) {
 				return true

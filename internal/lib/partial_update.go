@@ -70,7 +70,7 @@ func (u *handlerUser) handleOptions(w http.ResponseWriter, r *http.Request, reqP
 	w.WriteHeader(http.StatusOK)
 }
 
-func (u *handlerUser) handlePartialUpdate(w http.ResponseWriter, r *http.Request, reqPath string) {
+func (u *handlerUser) handlePartialUpdate(w http.ResponseWriter, r *http.Request, reqPath string, ls webdav.LockSystem) {
 	contentRange := r.Header.Get("Content-Range")
 	isContentRangePut := r.Method == "PUT" && contentRange != ""
 
@@ -96,7 +96,7 @@ func (u *handlerUser) handlePartialUpdate(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	release, status, err := u.confirmPartialUpdateLocks(r, reqPath)
+	release, status, err := u.confirmPartialUpdateLocks(r, reqPath, ls)
 	if err != nil {
 		http.Error(w, err.Error(), status)
 		return
@@ -137,28 +137,29 @@ func (u *handlerUser) handlePartialUpdate(w http.ResponseWriter, r *http.Request
 		}
 	}
 
+	body := io.Reader(r.Body)
 	if updateRange.hasEnd {
 		expected := updateRange.end - updateRange.offset + 1
 		if r.ContentLength >= 0 && r.ContentLength != expected {
 			http.Error(w, "content length does not match byte range", http.StatusRequestedRangeNotSatisfiable)
 			return
 		}
-	}
 
-	body := io.Reader(r.Body)
-	var cleanup func()
-	if updateRange.hasEnd {
-		body, cleanup, err = spoolBoundedBody(r.Body, updateRange.end-updateRange.offset+1)
+		staged, n, _, err := stageBody(io.LimitReader(r.Body, expected+1))
 		if err != nil {
-			// Other than a length mismatch, these come from the temporary file.
-			if errors.As(err, new(partialUpdateError)) {
-				writePartialUpdateError(w, err, http.StatusMethodNotAllowed)
-			} else {
-				writeFileError(w, err, http.StatusMethodNotAllowed)
-			}
+			writeFileError(w, err, http.StatusMethodNotAllowed)
 			return
 		}
-		defer cleanup()
+		defer func() {
+			_ = staged.Close()
+			_ = os.Remove(staged.Name())
+		}()
+
+		if n != expected {
+			http.Error(w, "body length does not match byte range", http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
+		body = staged
 	}
 
 	flag := os.O_RDWR
@@ -324,46 +325,41 @@ func parseByteRange(spec string, allowNegativeStart bool) (updateRange, error) {
 	return r, nil
 }
 
-func spoolBoundedBody(body io.Reader, expected int64) (io.Reader, func(), error) {
-	tmp, err := os.CreateTemp("", "webdav-partial-update-*")
+// stageBody copies body to a temporary file, which the caller closes and removes,
+// and returns its size. Errors of the file are [os.PathError] and answer 500,
+// while the rest are the client's and answer 400.
+func stageBody(body io.Reader) (*os.File, int64, int, error) {
+	f, err := os.CreateTemp("", "webdav-body-*")
 	if err != nil {
-		return nil, nil, err
+		return nil, 0, http.StatusInternalServerError, err
 	}
-	cleanup := func() {
-		name := tmp.Name()
-		_ = tmp.Close()
-		_ = os.Remove(name)
+
+	n, err := io.Copy(f, body)
+	if err == nil {
+		_, err = f.Seek(0, io.SeekStart)
 	}
-	cleanupOnError := true
-	defer func() {
-		if cleanupOnError {
-			cleanup()
+	if err != nil {
+		_ = f.Close()
+		_ = os.Remove(f.Name())
+
+		status := http.StatusBadRequest
+		if errors.As(err, new(*os.PathError)) {
+			status = http.StatusInternalServerError
 		}
-	}()
-
-	n, err := io.Copy(tmp, io.LimitReader(body, expected+1))
-	if err != nil {
-		return nil, nil, err
-	}
-	if n != expected {
-		return nil, nil, newPartialUpdateError(http.StatusRequestedRangeNotSatisfiable, "body length does not match byte range")
+		return nil, 0, status, err
 	}
 
-	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
-		return nil, nil, err
-	}
-	cleanupOnError = false
-	return tmp, cleanup, nil
+	return f, n, 0, nil
 }
 
 // confirmPartialUpdateLocks mirrors the unexported confirmLocks helper from
 // golang.org/x/net/webdav so that partial updates honor WebDAV locks the same
 // way regular PUT requests do. Keep it in sync if the upstream behavior changes.
-func (u *handlerUser) confirmPartialUpdateLocks(r *http.Request, src string) (release func(), status int, err error) {
+func (u *handlerUser) confirmPartialUpdateLocks(r *http.Request, src string, ls webdav.LockSystem) (release func(), status int, err error) {
 	hdr := r.Header.Get("If")
 	if hdr == "" {
 		now := time.Now()
-		token, err := u.handler.LockSystem.Create(now, webdav.LockDetails{
+		token, err := ls.Create(now, webdav.LockDetails{
 			Root:      src,
 			Duration:  -1,
 			ZeroDepth: true,
@@ -375,7 +371,7 @@ func (u *handlerUser) confirmPartialUpdateLocks(r *http.Request, src string) (re
 			return nil, http.StatusInternalServerError, err
 		}
 		return func() {
-			_ = u.handler.LockSystem.Unlock(now, token)
+			_ = ls.Unlock(now, token)
 		}, 0, nil
 	}
 
@@ -399,11 +395,8 @@ func (u *handlerUser) confirmPartialUpdateLocks(r *http.Request, src string) (re
 			if err != nil {
 				return nil, http.StatusNotFound, err
 			}
-			if lsrc == "" {
-				lsrc = src
-			}
 		}
-		release, err = u.handler.LockSystem.Confirm(time.Now(), lsrc, "", l.conditions...)
+		release, err = ls.Confirm(time.Now(), lsrc, "", l.conditions...)
 		if errors.Is(err, webdav.ErrConfirmationFailed) {
 			continue
 		}

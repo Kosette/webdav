@@ -1,9 +1,10 @@
 package lib
 
 import (
+	"context"
 	"crypto/sha256"
 	"errors"
-	"io"
+	"fmt"
 	"net/http"
 	"os"
 	"path"
@@ -39,7 +40,7 @@ type Handler struct {
 }
 
 func NewHandler(c *Config) (http.Handler, error) {
-	ls := webdav.NewMemLS()
+	ls := newLockStore(webdav.NewMemLS())
 
 	logFunc := func(r *http.Request, err error) {
 		lZap := getRequestLogger(r, c.BehindProxy)
@@ -114,13 +115,18 @@ func NewHandler(c *Config) (http.Handler, error) {
 
 // newHandlerUser prepares a user for serving, keeping the unwrapped file system
 // alongside the handler.
-func newHandlerUser(u User, c *Config, ls webdav.LockSystem, logFunc func(*http.Request, error)) *handlerUser {
+func newHandlerUser(u User, c *Config, ls *lockStore, logFunc func(*http.Request, error)) *handlerUser {
 	fs := permissionsFS{fs: buildFileSystem(u.UserPermissions, c.NoSniff), perms: u.UserPermissions}
 
 	return &handlerUser{
-		User:    u,
-		handler: buildWebdavHandler(u.UserPermissions, fs, c.Prefix, ls, logFunc),
-		fs:      fs,
+		User: u,
+		handler: webdav.Handler{
+			Prefix:     c.Prefix,
+			Logger:     logFunc,
+			FileSystem: fs,
+			LockSystem: newLockSystem(ls, u.UserPermissions, u.Username),
+		},
+		fs: fs,
 	}
 }
 
@@ -139,23 +145,6 @@ func buildFileSystem(p UserPermissions, noSniff bool) webdav.FileSystem {
 		Dir:     webdav.Dir(p.Directory),
 		noSniff: noSniff,
 	}
-}
-
-// buildWebdavHandler creates the [webdav.Handler] for a set of user permissions.
-func buildWebdavHandler(p UserPermissions, fs permissionsFS, prefix string, ls webdav.LockSystem, logFunc func(*http.Request, error)) webdav.Handler {
-	h := webdav.Handler{
-		Prefix:     prefix,
-		Logger:     logFunc,
-		FileSystem: fs,
-	}
-
-	if p.useDirectories {
-		h.LockSystem = newMultiDirLockSystem(ls, p.Directories)
-	} else {
-		h.LockSystem = newLockSystem(ls, p.Directory)
-	}
-
-	return h
 }
 
 // ServeHTTP determines if the request is for this plugin, and if all prerequisites are met.
@@ -215,24 +204,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	fileExists := func(filename string) bool {
-		_, err := user.fs.Stat(r.Context(), filename)
-		return !os.IsNotExist(err)
-	}
-
-	// Checks for user permissions relatively to this PATH.
-	allowed := user.Allowed(req, fileExists)
-
-	lZap.Debug("allowed & method & path", zap.Bool("allowed", allowed), zap.String("method", r.Method), zap.String("path", r.URL.Path))
-
-	if !allowed {
-		w.WriteHeader(http.StatusForbidden)
-		return
-	}
-
-	// The virtual root has no backing path, so its lock would cover every user's.
-	if r.Method == "LOCK" && user.useDirectories && req.path == "/" {
-		lZap.Info("denied a lock on the virtual root")
+	if err := user.authorize(r, req); err != nil {
+		lZap.Info("request denied", zap.String("method", r.Method), zap.String("path", req.path), zap.Error(err))
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
@@ -250,110 +223,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		release()
-	}
-
-	// MOVE and DELETE act on a whole source subtree in one call, so every
-	// descendant needs authorizing here. Reading COPY and PROPFIND out of the
-	// source goes through permFS instead.
-	//
-	// A LOCK can cover a subtree too. Excerpt from RFC4918, section 9.10.3:
-	//
-	//		If the Depth header is set to infinity, then the resource specified
-	//		in the Request-URI along with all its members, all the way down the
-	//		hierarchy, are to be locked.
-	//
-	//		If no Depth header is submitted on a LOCK request, then the request
-	//		MUST act as if a "Depth:infinity" had been submitted.
-	//
-	// A refresh keeps the scope the lock already has. From section 9.10.2:
-	//
-	//		This request MUST NOT have a body [...]. A server MUST ignore the
-	//		Depth header on a LOCK refresh.
-	//
-	// Section 9.10.3 also asks for a Multi-Status naming the member that failed,
-	// which would disclose a path the rules hide, so this answers 403.
-	if r.Method == "MOVE" || r.Method == "DELETE" ||
-		(r.Method == "LOCK" && r.Header.Get("Depth") != "0" && r.ContentLength != 0) {
-		// A rename also creates every descendant under the destination.
-		var dst string
-		if r.Method == "MOVE" {
-			dst = req.destination
-		}
-
-		ok, err := user.fs.allowedThroughout(r.Context(), req.path, dst, func(p Permissions) bool {
-			return p.Allowed(req, fileExists)
-		})
-		if err != nil {
-			lZap.Error("could not authorize subtree", zap.String("path", req.path), zap.Error(err))
-			w.WriteHeader(http.StatusForbidden)
-			return
-		}
-
-		if !ok {
-			lZap.Info("denied by a rule on a descendant", zap.String("method", r.Method), zap.String("path", req.path))
-			w.WriteHeader(http.StatusForbidden)
-			return
-		}
-	}
-
-	// Excerpt from RFC4918, section 9.9.3, on MOVE:
-	//
-	//		If a resource exists at the destination and the Overwrite header is
-	//		"T", then prior to performing the move, the server MUST perform a
-	//		DELETE with "Depth: infinity" on the destination resource.
-	//
-	// And from section 9.8.4, on COPY:
-	//
-	//		When a collection is overwritten, the membership of the destination
-	//		collection after the successful COPY request MUST be the same
-	//		membership as the source collection immediately before the COPY.
-	//
-	// Either way whatever the destination collection held is gone, which
-	// golang.org/x/net/webdav carries out as a RemoveAll before the rename or
-	// the copy. Writing over a file is an update, already authorized by Allowed,
-	// but removing a collection takes everything under it. Nothing writes to
-	// those descendants, they are only destroyed, so authorize the destination
-	// the way DELETE on that collection would be.
-	if (r.Method == "MOVE" || r.Method == "COPY") && req.destination != "" {
-		info, err := user.fs.Stat(r.Context(), req.destination)
-		if err == nil && info.IsDir() {
-			deletable := func(p Permissions) bool { return p.Delete }
-
-			// allowedThroughout reaches descendants only, and the destination
-			// check in Allowed covers the collection itself as an update rather
-			// than a delete, so that is checked here.
-			ok := user.allowedAt(req.destination, deletable)
-			if ok {
-				ok, err = user.fs.allowedThroughout(r.Context(), req.destination, "", deletable)
-				if err != nil {
-					lZap.Error("could not authorize destination subtree", zap.String("destination", req.destination), zap.Error(err))
-					w.WriteHeader(http.StatusForbidden)
-					return
-				}
-			}
-
-			if !ok {
-				lZap.Info("denied by a rule on the destination collection", zap.String("method", r.Method), zap.String("destination", req.destination))
-				w.WriteHeader(http.StatusForbidden)
-				return
-			}
-		}
-	}
-
-	// Allowed covers the destination itself, not the descendants a copy creates under it.
-	if r.Method == "COPY" && r.Header.Get("Depth") != "0" && req.destination != "" {
-		ok, err := user.fs.creatableThroughout(r.Context(), req.path, req.destination)
-		if err != nil {
-			lZap.Error("could not authorize destination descendants", zap.String("destination", req.destination), zap.Error(err))
-			w.WriteHeader(http.StatusForbidden)
-			return
-		}
-
-		if !ok {
-			lZap.Info("denied by a rule under the destination", zap.String("method", r.Method), zap.String("destination", req.destination))
-			w.WriteHeader(http.StatusForbidden)
-			return
-		}
 	}
 
 	if r.Method == "HEAD" {
@@ -403,14 +272,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 
 				w.Header().Set("Content-Type", "text/html; charset=utf-8")
-				if r.Method == "GET" {
-					w.WriteHeader(http.StatusOK)
-					if _, err := w.Write([]byte(html)); err != nil {
-						lZap.Error("failed to write directory listing", zap.Error(err))
-					}
-				} else {
-					// HEAD: write headers only
-					w.WriteHeader(http.StatusOK)
+				if _, err := w.Write([]byte(html)); err != nil {
+					lZap.Error("failed to write directory listing", zap.Error(err))
 				}
 				return
 			}
@@ -434,8 +297,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	handler := user.handler
+	handler.LockSystem = handler.LockSystem.(*lockSystem).forRequest(r, req)
+
 	if r.Method == "PATCH" || (r.Method == "PUT" && r.Header.Get("Content-Range") != "") {
-		user.handlePartialUpdate(w, r, req.path)
+		user.handlePartialUpdate(w, r, req.path, handler.LockSystem)
 		return
 	}
 
@@ -464,36 +330,21 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if r.Method == http.MethodPut && r.Body != http.NoBody {
 		// Upstream truncates the destination before reading the request body.
-		body, err := os.CreateTemp("", "webdav-put-*")
+		body, _, status, err := stageBody(r.Body)
 		if err != nil {
-			lZap.Error("could not stage PUT body", zap.Error(err))
-			http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+			lZap.Info("could not stage PUT body", zap.Error(err))
+			http.Error(w, http.StatusText(status), status)
 			return
 		}
 		defer func() {
 			_ = body.Close()
 			_ = os.Remove(body.Name())
 		}()
-
-		_, err = io.Copy(body, r.Body)
-		// Writes to body fail with [os.PathError], so anything else is the client's.
-		if err != nil && !errors.As(err, new(*os.PathError)) {
-			lZap.Debug("incomplete PUT body", zap.Error(err))
-			http.Error(w, "incomplete PUT body", http.StatusBadRequest)
-			return
-		}
-		if err == nil {
-			_, err = body.Seek(0, io.SeekStart)
-		}
-		if err != nil {
-			lZap.Error("could not stage PUT body", zap.Error(err))
-			http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
-			return
-		}
 		r.Body = body
 
 		// The destination may have been created or removed while reading the body.
-		if !user.Allowed(req, fileExists) {
+		if err := user.authorize(r, req); err != nil {
+			lZap.Info("request denied", zap.String("method", r.Method), zap.String("path", req.path), zap.Error(err))
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
@@ -538,11 +389,120 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Runs the WebDAV.
-	handler := user.handler
 	if r.Method == "PROPFIND" {
 		handler.FileSystem = propfindFS{FileSystem: handler.FileSystem, infos: map[string]os.FileInfo{}}
 	}
+
+	// Upstream removes an existing destination first, and copies a folder into
+	// itself without end, so the destination must not be the source, hold it or
+	// sit inside it. Names differing only in case can be one entry on a
+	// case-insensitive disk. A mount cannot be moved, which [multiDir.Rename]
+	// reports only after that removal.
+	if (r.Method == "MOVE" || r.Method == "COPY") && req.destination != "" {
+		if r.Method == "MOVE" && user.sameEntry(req.path, req.destination) {
+			handler.FileSystem = renameFS{FileSystem: handler.FileSystem, dst: req.destination}
+		} else if user.overlaps(req.path, req.destination) || (r.Method == "MOVE" && user.mountRoot(req.path)) {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+	}
 	handler.ServeHTTP(w, r)
+}
+
+// authorize returns why the rules refuse the request, or nil.
+func (u *handlerUser) authorize(r *http.Request, req *request) error {
+	ctx := r.Context()
+	fileExists := func(filename string) bool {
+		_, err := u.fs.Stat(ctx, filename)
+		return !os.IsNotExist(err)
+	}
+
+	if !u.Allowed(req, fileExists) {
+		return errDenied
+	}
+
+	// The virtual root has no backing path, so its lock would cover every user's.
+	if r.Method == "LOCK" && u.useDirectories && req.path == "/" {
+		return errors.New("lock on the virtual root")
+	}
+
+	// MOVE and DELETE act on a whole source subtree in one call, so every
+	// descendant needs authorizing here. Reading COPY and PROPFIND out of the
+	// source goes through permFS instead.
+	//
+	// A LOCK can cover a subtree too. Excerpt from RFC4918, section 9.10.3:
+	//
+	//		If the Depth header is set to infinity, then the resource specified
+	//		in the Request-URI along with all its members, all the way down the
+	//		hierarchy, are to be locked.
+	//
+	//		If no Depth header is submitted on a LOCK request, then the request
+	//		MUST act as if a "Depth:infinity" had been submitted.
+	//
+	// A refresh keeps the scope the lock already has. From section 9.10.2:
+	//
+	//		This request MUST NOT have a body [...]. A server MUST ignore the
+	//		Depth header on a LOCK refresh.
+	//
+	// Section 9.10.3 also asks for a Multi-Status naming the member that failed,
+	// which would disclose a path the rules hide, so this answers 403.
+	if r.Method == "MOVE" || r.Method == "DELETE" ||
+		(r.Method == "LOCK" && r.Header.Get("Depth") != "0" && r.ContentLength != 0) {
+		// A rename also creates every descendant under the destination.
+		var dst string
+		if r.Method == "MOVE" {
+			dst = req.destination
+		}
+
+		if err := u.fs.allowedThroughout(ctx, req.path, dst, func(p Permissions) bool {
+			return p.Allowed(req, fileExists)
+		}); err != nil {
+			return fmt.Errorf("descendant: %w", err)
+		}
+	}
+
+	// Excerpt from RFC4918, section 9.9.3, on MOVE:
+	//
+	//		If a resource exists at the destination and the Overwrite header is
+	//		"T", then prior to performing the move, the server MUST perform a
+	//		DELETE with "Depth: infinity" on the destination resource.
+	//
+	// And from section 9.8.4, on COPY:
+	//
+	//		When a collection is overwritten, the membership of the destination
+	//		collection after the successful COPY request MUST be the same
+	//		membership as the source collection immediately before the COPY.
+	//
+	// Either way whatever the destination collection held is gone, which
+	// golang.org/x/net/webdav carries out as a RemoveAll before the rename or
+	// the copy. Writing over a file is an update, already authorized by Allowed,
+	// but removing a collection takes everything under it. Nothing writes to
+	// those descendants, they are only destroyed, so authorize the destination
+	// the way DELETE on that collection would be.
+	if (r.Method == "MOVE" || r.Method == "COPY") && req.destination != "" {
+		if info, err := u.fs.Stat(ctx, req.destination); err == nil && info.IsDir() {
+			deletable := func(p Permissions) bool { return p.Delete }
+
+			// allowedThroughout reaches descendants only, and the destination
+			// check in Allowed covers the collection itself as an update rather
+			// than a delete, so that is checked here.
+			if !u.allowedAt(req.destination, deletable) {
+				return fmt.Errorf("destination: %w", errDenied)
+			}
+			if err := u.fs.allowedThroughout(ctx, req.destination, "", deletable); err != nil {
+				return fmt.Errorf("destination: %w", err)
+			}
+		}
+	}
+
+	// Allowed covers the destination itself, not the descendants a copy creates under it.
+	if r.Method == "COPY" && r.Header.Get("Depth") != "0" && req.destination != "" {
+		if err := u.fs.creatableThroughout(ctx, req.path, req.destination); err != nil {
+			return fmt.Errorf("destination: %w", err)
+		}
+	}
+
+	return nil
 }
 
 // maxLockTimeout is the longest a lock lasts without a refresh, in seconds.
@@ -620,4 +580,67 @@ type responseWriterNoBody struct {
 
 func (w responseWriterNoBody) Write(data []byte) (int, error) {
 	return len(data), nil
+}
+
+// sameEntry reports whether the request paths a and b name one entry on disk,
+// as names differing only in case do on a case-insensitive one.
+func (p UserPermissions) sameEntry(a, b string) bool {
+	pa, okA := p.backingPath(a)
+	pb, okB := p.backingPath(b)
+	if !okA || !okB || foldPath(pa) != foldPath(pb) {
+		return false
+	}
+
+	infoA, errA := os.Lstat(pa)
+	infoB, errB := os.Lstat(pb)
+	return errA == nil && errB == nil && os.SameFile(infoA, infoB)
+}
+
+// overlaps reports whether the request paths a and b are one entry on disk, or
+// one holds the other. Disk paths are compared, as a mount may sit inside another.
+func (p UserPermissions) overlaps(a, b string) bool {
+	// The virtual root has no backing path, and holds every mount.
+	if p.useDirectories && (cleanName(a) == "/" || cleanName(b) == "/") {
+		return true
+	}
+
+	pa, okA := p.backingPath(a)
+	pb, okB := p.backingPath(b)
+	if p.caseInsensitive {
+		pa, pb = foldPath(pa), foldPath(pb)
+	}
+	return okA && okB && (inside(pa, pb) || inside(pb, pa))
+}
+
+// backingPath returns where the request path name is stored on disk.
+func (p UserPermissions) backingPath(name string) (string, bool) {
+	if !p.useDirectories {
+		return filepath.Join(p.Directory, filepath.FromSlash(cleanName(name))), true
+	}
+
+	mount, rest, err := multiDir{mounts: p.Directories}.resolve(name)
+	if err != nil {
+		return "", false
+	}
+	return mount.filePath(rest), true
+}
+
+// mountRoot reports whether the request path name is a mount itself.
+func (p UserPermissions) mountRoot(name string) bool {
+	_, rest, err := multiDir{mounts: p.Directories}.resolve(name)
+	return p.useDirectories && err == nil && rest == "/"
+}
+
+// renameFS answers a MOVE's destination as missing, so [webdav.Handler]
+// renames the source onto it rather than removing it first.
+type renameFS struct {
+	webdav.FileSystem
+	dst string
+}
+
+func (f renameFS) Stat(ctx context.Context, name string) (os.FileInfo, error) {
+	if cleanName(name) == cleanName(f.dst) {
+		return nil, os.ErrNotExist
+	}
+	return f.FileSystem.Stat(ctx, name)
 }
